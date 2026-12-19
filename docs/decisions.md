@@ -5,6 +5,7 @@
 ## 2026-12-19：補上 project-template 的結構
 - 背景：這個 repo 是 fork 上游 oh-my-wrist 建立的，沒有從 `project-template` 複製，缺少 `AGENTS.md`、`handoff/` 等。
 - 決定：補上 `AGENTS.md`、`CLAUDE.md`、`handoff/`、本檔，`.gitignore` 加機密檔規則。`README.md` 保留上游內容。
+- 補充：Sky 決定雲端開的 PR 開好後直接自動合併。
 - 沒選的方案：範本的 `.gitignore` 會忽略 `.vscode/`，但本 repo 有追蹤 `garmin/.vscode/launch.json`，所以不加這條。
 
 ## 2026-12-19：手錶核准與拒絕的設計（PR #1）

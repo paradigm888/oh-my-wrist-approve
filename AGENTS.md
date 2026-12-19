@@ -38,7 +38,7 @@ Fork 自 [yazon/oh-my-wrist](https://github.com/yazon/oh-my-wrist)（在 Garmin 
 
 - 開始修改前先 `git pull`，確定是在最新的 `main` 上。
 - 同一個功能不要兩邊同時改。
-- 雲端在分支上開 PR 時：等 Sky 確認後再合併。
+- 雲端在分支上開 PR 時：Sky 同意 PR 開好後直接自動合併。
 - commit 訊息簡短說明改了什麼；有分資料夾時，開頭標上資料夾名稱。
 
 ## 交接流程
