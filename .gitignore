@@ -13,3 +13,21 @@ garmin/bin/
 # Node dependencies
 .opencode/node_modules/
 node_modules/
+
+# Secrets (from project-template)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+# Garmin developer signing key
+developer_key
+*.der
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
