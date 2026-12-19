@@ -131,6 +131,23 @@ done
 
 MONKEYC="$(find_monkeyc)"
 
+# --- Check that image resources are real files, not Git LFS pointers ----------
+# Without git-lfs installed, a clone leaves 130-byte text pointers in place of
+# the PNGs and monkeyc fails with "Could not process image for bitmap".
+
+LFS_POINTERS=()
+while IFS= read -r -d '' img; do
+    if head -c 64 "$img" | grep -q "git-lfs.github.com/spec"; then
+        LFS_POINTERS+=("$img")
+    fi
+done < <(find "$REPO_ROOT/garmin/resources" -name '*.png' -print0)
+
+if [[ ${#LFS_POINTERS[@]} -gt 0 ]]; then
+    echo "Error: ${#LFS_POINTERS[@]} PNG resource(s) are Git LFS pointers, e.g. ${LFS_POINTERS[0]}" >&2
+    echo "Install git-lfs and run 'git lfs pull' before building." >&2
+    exit 1
+fi
+
 if [[ -n "$KEY_OVERRIDE" ]]; then
     DEV_KEY="$KEY_OVERRIDE"
 else
