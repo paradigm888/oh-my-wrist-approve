@@ -13,6 +13,8 @@ Responsibilities
      - ALERT_CHAR_UUID           (Read + Notify)
      - STATS_CLAUDE_CHAR_UUID    (Read + Notify) — Claude-only counters
      - STATS_OPENCODE_CHAR_UUID  (Read + Notify) — OpenCode-only counters
+     - APPROVAL_CHAR_UUID        (Read + Notify + Write) — permission
+       requests to the watch, allow/deny answers back (see ohm.approval)
 3. On receiving a status update:
      a. Route the IPC message into the matching provider's SessionState via
         MultiProviderSessionState.
@@ -67,11 +69,15 @@ else:
     )  # type: ignore[import]
 from loguru import logger
 
+from ohm.approval import ApprovalBroker
 from ohm.config import get_control_token, load_config
 from ohm.history_encoder import encode_event
 from ohm.protocol import (
     ALERT_CHAR_UUID,
     ALERT_NONE,
+    APPROVAL_CHAR_UUID,
+    APPROVAL_PIPE_PATH,
+    APPROVAL_RESP_MAGIC,
     OHM_SERVICE_UUID,
     CanonicalIpcMessage,
     HISTORY_CHAR_UUID,
@@ -329,6 +335,9 @@ class BleDaemon:
         # _agent_process: bluetoothctl subprocess (fallback)
         self._agent_bus: Any = None
         self._agent_process: Any = None
+        # Watch-side permission approvals (Claude Code PermissionRequest hook).
+        self._approvals = ApprovalBroker(self._push_approval_frame)
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     # ------------------------------------------------------------------
     # BLE setup
@@ -411,6 +420,18 @@ class BleDaemon:
             GATTAttributePermissions.readable,
         )
 
+        # APPROVAL: request frames notify to the watch; the watch writes its
+        # allow/deny answer back to the same characteristic.
+        await server.add_new_characteristic(
+            target_service_uuid,
+            APPROVAL_CHAR_UUID,
+            GATTCharacteristicProperties.read
+            | GATTCharacteristicProperties.notify
+            | GATTCharacteristicProperties.write,
+            None,
+            GATTAttributePermissions.readable | GATTAttributePermissions.writeable,
+        )
+
         try:
             await server.start()
 
@@ -429,6 +450,9 @@ class BleDaemon:
             )
             server.get_characteristic(USAGE_CHAR_UUID).value = bytearray(
                 self._usage_payload()
+            )
+            server.get_characteristic(APPROVAL_CHAR_UUID).value = bytearray(
+                self._approvals.current_frame
             )
             self._server = server
             self._connection_id = target_connection_id
@@ -1002,6 +1026,8 @@ class BleDaemon:
                 self._device_connected = is_conn
                 if not is_conn:
                     self._has_subscribers = False
+                    # Nobody can answer now: let the terminal prompt decide.
+                    self._approvals.cancel_all()
             elif is_conn:
                 # Heartbeat while connected — proves the monitor is alive
                 # and that is_connected() still returns True.
@@ -1338,6 +1364,8 @@ class BleDaemon:
             return "STATS_OPENCODE"
         if u == USAGE_CHAR_UUID.upper():
             return "USAGE"
+        if u == APPROVAL_CHAR_UUID.upper():
+            return "APPROVAL"
         return uuid[:8]
 
     def _handle_read(
@@ -1370,6 +1398,10 @@ class BleDaemon:
             val = bytearray(self._usage_payload())
             logger.info("GATT read: {} ({} bytes)", name, len(val))
             return val
+        if uuid == APPROVAL_CHAR_UUID.upper():
+            val = bytearray(self._approvals.current_frame)
+            logger.info("GATT read: {} ({} bytes)", name, len(val))
+            return val
         logger.warning("GATT read: unknown char {}", uuid)
         return bytearray()
 
@@ -1384,6 +1416,14 @@ class BleDaemon:
             raw = bytes(value) if value is not None else b""
         except Exception:
             raw = b""
+
+        # Approval answer from the watch.  Checked before the CCCD heuristics
+        # below; the magic first byte means it can never look like a CCCD
+        # write.  May run on a non-loop thread (WinRT), so hop to the loop.
+        if len(raw) == 3 and raw[0] == APPROVAL_RESP_MAGIC:
+            logger.info("Approval answer from watch: 0x{}", raw.hex())
+            self._dispatch_approval_response(raw)
+            return
 
         if raw == b"\x01\x00":
             # Notification subscribe — do NOT push immediately.  Pushing while
@@ -1437,6 +1477,9 @@ class BleDaemon:
         self._notify_history()
         self._push_stats(force=True)
         self._push_usage(force=True)
+        # Re-send a pending approval prompt to a freshly connected watch.
+        if self._approvals.pending_count:
+            self._push_approval_frame(self._approvals.current_frame)
 
     # ------------------------------------------------------------------
     # History frame push
@@ -1513,6 +1556,91 @@ class BleDaemon:
                     logger.debug("Alert reset to 0x00")
                 except Exception as exc:
                     logger.warning("Failed to reset alert: {}", exc)
+
+    # ------------------------------------------------------------------
+    # Watch approvals
+    # ------------------------------------------------------------------
+
+    def _watch_ready(self) -> bool:
+        return (
+            self._server is not None
+            and self._device_connected
+            and self._has_subscribers
+            and not self._subscribe_settling
+        )
+
+    def _push_approval_frame(self, frame: bytes) -> None:
+        """Store *frame* on APPROVAL_CHAR_UUID and notify the watch."""
+        if self._server is None:
+            return
+        try:
+            self._server.get_characteristic(APPROVAL_CHAR_UUID).value = bytearray(frame)
+            self._enqueue_notify(APPROVAL_CHAR_UUID)
+            logger.info("Approval frame pushed: {}", frame.hex())
+        except Exception as exc:
+            logger.warning("Failed to push approval frame: {}", exc)
+
+    def _dispatch_approval_response(self, raw: bytes) -> None:
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                if asyncio.get_running_loop() is loop:
+                    self._apply_approval_response(raw)
+                    return
+            except RuntimeError:
+                pass
+            loop.call_soon_threadsafe(self._apply_approval_response, raw)
+        else:
+            self._apply_approval_response(raw)
+
+    def _apply_approval_response(self, raw: bytes) -> None:
+        if not self._approvals.handle_response(raw):
+            logger.info("Approval answer ignored (stale or unknown id)")
+
+    async def _decide_approval(
+        self, msg: CanonicalIpcMessage, disconnected: asyncio.Future | None = None
+    ) -> str | None:
+        """Ask the watch about one permission request.
+
+        Returns "allow", "deny", or None when there is no decision (feature
+        disabled, watch not connected, timeout, or the hook went away).
+        """
+        cfg = load_config()
+        if not cfg.approval_enabled or not self._watch_ready():
+            logger.info("Approval request skipped (watch not ready or disabled)")
+            return None
+        try:
+            timeout = float((msg.meta or {}).get("timeout_s", cfg.approval_timeout_s))
+        except (TypeError, ValueError):
+            timeout = float(cfg.approval_timeout_s)
+        timeout = max(1.0, min(timeout, float(cfg.approval_timeout_s)))
+        tool_input = (msg.meta or {}).get("tool_input")
+        logger.info("Approval request: tool={} timeout={}s", msg.tool_name, timeout)
+        req = asyncio.ensure_future(
+            self._approvals.request(
+                msg.tool_name,
+                tool_input if isinstance(tool_input, dict) else {},
+                timeout,
+            )
+        )
+        if disconnected is None:
+            decision = await req
+        else:
+            done, _ = await asyncio.wait(
+                {req, disconnected}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if req in done:
+                decision = req.result()
+            else:
+                logger.info("Approval hook went away; clearing watch prompt")
+                req.cancel()
+                try:
+                    await req
+                except asyncio.CancelledError:
+                    pass
+                decision = None
+        logger.info("Approval decision: {}", decision)
+        return decision
 
     def _notify_history(self) -> None:
         """Re-push the most recent HISTORY frame to subscribers.
@@ -1822,11 +1950,39 @@ class BleDaemon:
             raw = await asyncio.wait_for(reader.readline(), timeout=2.0)
             if raw:
                 msg = decode_message(raw)
-                self._process_ipc_message(msg)
+                if (
+                    isinstance(msg, CanonicalIpcMessage)
+                    and msg.canonical_event == "approval_request"
+                ):
+                    await self._answer_approval_client(msg, reader, writer)
+                else:
+                    self._process_ipc_message(msg)
         except Exception as exc:
             logger.debug("IPC client error: {}", exc)
         finally:
             writer.close()
+
+    async def _answer_approval_client(
+        self,
+        msg: CanonicalIpcMessage,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """Wait for the watch, then write one JSON reply line to the hook.
+
+        EOF on *reader* means the hook exited (e.g. the user answered in the
+        terminal first), which withdraws the request from the watch.
+        """
+        eof = asyncio.ensure_future(reader.read())
+        try:
+            decision = await self._decide_approval(msg, disconnected=eof)
+        finally:
+            eof.cancel()
+        writer.write((json.dumps({"decision": decision}) + "\n").encode("utf-8"))
+        try:
+            await writer.drain()
+        except Exception:
+            pass
 
     async def _start_unix_server(self) -> asyncio.AbstractServer:
         socket_path = Path(SOCKET_PATH)
@@ -1933,6 +2089,85 @@ class BleDaemon:
             finally:
                 ctypes.windll.kernel32.CloseHandle(handle)  # type: ignore[attr-defined]
 
+    async def _start_approval_pipe_server(self) -> None:
+        """Windows duplex pipe for approval requests (one task per client).
+
+        Kept apart from the main inbound pipe, which serves one client at a
+        time: an approval can wait a minute for the watch.
+        """
+        import ctypes
+        import ctypes.wintypes as wt  # type: ignore[import]
+
+        PIPE_ACCESS_DUPLEX = 0x00000003
+        PIPE_TYPE_BYTE = 0x00000000
+        PIPE_WAIT = 0x00000000
+        PIPE_UNLIMITED_INSTANCES = 255
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        CHUNK_SIZE = 4096
+        MAX_MESSAGE = 65536
+        k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        loop = asyncio.get_event_loop()
+
+        def _read_line(h: int) -> bytes:
+            chunks: list[bytes] = []
+            total = 0
+            while total < MAX_MESSAGE:
+                buf = ctypes.create_string_buffer(CHUNK_SIZE)
+                got = wt.DWORD(0)
+                ok = k32.ReadFile(h, buf, CHUNK_SIZE, ctypes.byref(got), None)
+                if not ok or got.value == 0:
+                    break
+                chunk = buf.raw[: got.value]
+                chunks.append(chunk)
+                total += got.value
+                if b"\n" in chunk:
+                    break
+            return b"".join(chunks)
+
+        def _write_all(h: int, data: bytes) -> None:
+            written = wt.DWORD(0)
+            k32.WriteFile(h, data, len(data), ctypes.byref(written), None)
+            k32.FlushFileBuffers(h)
+
+        async def _serve(h: int) -> None:
+            try:
+                raw = (await loop.run_in_executor(None, _read_line, h)).rstrip(b"\r\n")
+                decision = None
+                if raw:
+                    msg = decode_message(raw)
+                    if (
+                        isinstance(msg, CanonicalIpcMessage)
+                        and msg.canonical_event == "approval_request"
+                    ):
+                        decision = await self._decide_approval(msg)
+                reply = (json.dumps({"decision": decision}) + "\n").encode("utf-8")
+                await loop.run_in_executor(None, _write_all, h, reply)
+            except Exception as exc:
+                logger.debug("Approval pipe client error: {}", exc)
+            finally:
+                k32.DisconnectNamedPipe(h)
+                k32.CloseHandle(h)
+
+        while not self._stop_event.is_set():
+            handle = k32.CreateNamedPipeW(
+                APPROVAL_PIPE_PATH,
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                CHUNK_SIZE,
+                CHUNK_SIZE,
+                0,
+                None,
+            )
+            if handle == INVALID_HANDLE_VALUE:
+                logger.error("Failed to create approval pipe")
+                await asyncio.sleep(1)
+                continue
+            await loop.run_in_executor(
+                None, lambda h=handle: k32.ConnectNamedPipe(h, None)
+            )
+            asyncio.ensure_future(_serve(handle))
+
     # ------------------------------------------------------------------
     # Main run loop
     # ------------------------------------------------------------------
@@ -1947,6 +2182,7 @@ class BleDaemon:
             for sig in (signal.SIGINT, signal.SIGTERM):
                 loop.add_signal_handler(sig, self._stop_event.set)
 
+        self._loop = asyncio.get_running_loop()
         try:
             await self._setup_ble()
 
@@ -1959,7 +2195,11 @@ class BleDaemon:
                 async with ipc_server:
                     await self._stop_event.wait()
             else:
+                approval_pipe_task = asyncio.ensure_future(
+                    self._start_approval_pipe_server()
+                )
                 await self._start_pipe_server()
+                approval_pipe_task.cancel()
 
             stats_task.cancel()
             notify_task.cancel()

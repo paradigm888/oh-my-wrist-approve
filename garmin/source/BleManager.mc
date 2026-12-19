@@ -11,6 +11,8 @@
 // HISTORY_CHAR_UUID carries one binary frame per event (see
 // HistoryDecoder.mc).  ALERT_CHAR_UUID triggers a vibration pattern.
 // STATS_CLAUDE/OPENCODE_CHAR_UUID are per-provider session JSON.
+// APPROVAL_CHAR_UUID carries permission requests in (notify) and the
+// user's allow/deny answer out (write) — see ApprovalModel.mc.
 
 using Toybox.BluetoothLowEnergy as BLE;
 using Toybox.Attention;
@@ -39,6 +41,9 @@ var STATS_OPENCODE_CHAR_UUID = BLE.stringToUuid(
     "0FA155B5-0C21-723A-970C-9821F1C5FFAB"
 );
 var USAGE_CHAR_UUID = BLE.stringToUuid("0FA155B6-0C21-723A-970C-9821F1C5FFAB");
+var APPROVAL_CHAR_UUID = BLE.stringToUuid(
+    "0FA155B7-0C21-723A-970C-9821F1C5FFAB"
+);
 
 function refreshOhmServiceUuid() {
     OHM_SERVICE_UUID = ConnectionIdModel.serviceUuidForCurrentId();
@@ -139,6 +144,10 @@ function registerBleProfile() {
                 :uuid => USAGE_CHAR_UUID,
                 :descriptors => [BLE.cccdUuid()],
             },
+            {
+                :uuid => APPROVAL_CHAR_UUID,
+                :descriptors => [BLE.cccdUuid()],
+            },
         ],
     };
     BLE.registerProfile(profile);
@@ -194,6 +203,7 @@ class OhMyWristBleDelegate extends BLE.BleDelegate {
     var _charStatsClaude;
     var _charStatsOpencode;
     var _charUsage;
+    var _charApproval;
 
     // Connected-device tracking so the app can forcibly drop the link in
     // onStop() via BLE.unpairDevice() — without this the daemon waits 4–10 s
@@ -271,6 +281,7 @@ class OhMyWristBleDelegate extends BLE.BleDelegate {
         _charStatsClaude = null;
         _charStatsOpencode = null;
         _charUsage = null;
+        _charApproval = null;
         _connectedDevice = null;
         _currentSubscribingUuid = null;
         _retriedCccds = {};
@@ -526,6 +537,7 @@ class OhMyWristBleDelegate extends BLE.BleDelegate {
         _charStatsClaude = null;
         _charStatsOpencode = null;
         _charUsage = null;
+        _charApproval = null;
         _subscribeQueue = [];
         _discoveryAttempts = 0;
         _currentSubscribingUuid = null;
@@ -703,6 +715,7 @@ class OhMyWristBleDelegate extends BLE.BleDelegate {
         _charStatsClaude = null;
         _charStatsOpencode = null;
         _charUsage = null;
+        _charApproval = null;
         _discoveryDevice = null;
         _connectedDevice = null;
         _pendingScanResult = null;
@@ -1256,6 +1269,7 @@ class OhMyWristBleDelegate extends BLE.BleDelegate {
             STATS_CLAUDE_CHAR_UUID,
             STATS_OPENCODE_CHAR_UUID,
             USAGE_CHAR_UUID,
+            APPROVAL_CHAR_UUID,
         ];
         _setPhase(PHASE_SUBSCRIBING);
         _subscribeNext();
@@ -1289,6 +1303,8 @@ class OhMyWristBleDelegate extends BLE.BleDelegate {
                     _charStatsOpencode = ch;
                 } else if (charUuid.equals(USAGE_CHAR_UUID)) {
                     _charUsage = ch;
+                } else if (charUuid.equals(APPROVAL_CHAR_UUID)) {
+                    _charApproval = ch;
                 }
             }
         } catch (e) {
@@ -1344,6 +1360,7 @@ class OhMyWristBleDelegate extends BLE.BleDelegate {
         _charStatsClaude = null;
         _charStatsOpencode = null;
         _charUsage = null;
+        _charApproval = null;
         _discoveryDevice = null;
         _connectedDevice = null;
         _currentSubscribingUuid = null;
@@ -1377,6 +1394,9 @@ class OhMyWristBleDelegate extends BLE.BleDelegate {
         _retriedCccds = {};
 
         StatusModel.setConnected(false);
+        // The daemon drops pending approvals when the link goes; close the
+        // prompt so a stale request can't be answered later.
+        ApprovalModel.dismiss();
         _setPhase(PHASE_SCANNING);
         WatchUi.requestUpdate();
 
@@ -1545,6 +1565,11 @@ class OhMyWristBleDelegate extends BLE.BleDelegate {
             if (frame != null) {
                 StatusModel.appendEvent(frame);
                 WatchUi.requestUpdate();
+            }
+        } else if (characteristic == _charApproval) {
+            var req = HistoryDecoder.decodeFrame(value);
+            if (req != null) {
+                ApprovalModel.applyFrame(req);
             }
         } else if (characteristic == _charAlert) {
             if (value != null && value.size() > 0) {
@@ -1722,11 +1747,32 @@ class OhMyWristBleDelegate extends BLE.BleDelegate {
     // ------------------------------------------------------------------
 
     // Called by the BLE stack after Characteristic.requestWrite()
-    // completes.  Currently a diagnostic stub — we don't write to
-    // characteristics yet (only CCCD descriptors), but having this
-    // callback prevents silent write failures if the profile gains
-    // writable characteristics in the future.
+    // completes.  The only characteristic we write is APPROVAL, so the
+    // result goes straight to ApprovalModel.
     function onCharacteristicWrite(characteristic, status) as Void {
         System.println("BLE: onCharacteristicWrite status=" + status);
+        ApprovalModel.onWriteResult(status == BLE.STATUS_SUCCESS);
+    }
+
+    // Write the user's answer ([0xA5, id, decision]) to APPROVAL_CHAR_UUID.
+    // Returns false when the link isn't ready or the write can't be queued.
+    // Only called in PHASE_READY, when no CCCD write is in flight.
+    function sendApprovalDecision(reqId, decision) {
+        if (_charApproval == null || _phase != PHASE_READY) {
+            return false;
+        }
+        var payload = new [3]b;
+        payload[0] = ApprovalModel.RESP_MAGIC;
+        payload[1] = reqId;
+        payload[2] = decision;
+        try {
+            _charApproval.requestWrite(payload, {
+                :writeType => BLE.WRITE_TYPE_WITH_RESPONSE,
+            });
+        } catch (e) {
+            System.println("BLE: approval requestWrite threw");
+            return false;
+        }
+        return true;
     }
 }

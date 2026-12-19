@@ -85,6 +85,35 @@ STATS_OPENCODE_CHAR_UUID = "0FA155B5-0C21-723A-970C-9821F1C5FFAB"
 # percentages.  Claude-only — OpenCode has no equivalent.
 USAGE_CHAR_UUID = "0FA155B6-0C21-723A-970C-9821F1C5FFAB"
 
+# Characteristic: watch-side permission approval (binary, Read + Notify + Write).
+#
+# Daemon -> watch (notify): one approval-request frame, same 4-byte header
+# shape as HISTORY so it fits ATT MTU 23:
+#
+#   +--------+--------+--------+--------+----------------+
+#   | ver:1  | id:1   | kind:1 | len:1  | text: len B    |
+#   +--------+--------+--------+--------+----------------+
+#
+#   id   = 1..255 request id (0 never used)
+#   kind = APPROVAL_KIND_* (0 = clear / no request pending)
+#   text = short UTF-8 summary (command, file name, URL host…)
+#
+# Watch -> daemon (write): 3 bytes ``[APPROVAL_RESP_MAGIC, id, decision]``.
+# The magic byte keeps a response from ever looking like a CCCD write
+# (0x01 0x00 / 0x00 0x00), which the daemon's write handler special-cases.
+APPROVAL_CHAR_UUID = "0FA155B7-0C21-723A-970C-9821F1C5FFAB"
+
+APPROVAL_RESP_MAGIC = 0xA5
+APPROVAL_DECISION_ALLOW = 0x01
+APPROVAL_DECISION_DENY = 0x02
+
+APPROVAL_KIND_CLEAR = 0x00
+APPROVAL_KIND_BASH = 0x01
+APPROVAL_KIND_EDIT = 0x02
+APPROVAL_KIND_WEB = 0x03
+APPROVAL_KIND_MCP = 0x04
+APPROVAL_KIND_OTHER = 0x05
+
 # History wire protocol
 # ----------------------
 # Each notification on HISTORY_CHAR_UUID is one self-contained binary frame:
@@ -129,6 +158,10 @@ def _default_unix_socket_path() -> str:
 
 SOCKET_PATH = _default_unix_socket_path()
 NAMED_PIPE_PATH = r"\\.\pipe\ohm"
+# Separate duplex pipe for request/response traffic (watch approvals).  The
+# main pipe is inbound-only and served one client at a time, so a long-lived
+# approval wait there would stall every other hook event.
+APPROVAL_PIPE_PATH = r"\\.\pipe\ohm-approve"
 
 # Resolve at import time which backend to use
 if sys.platform == "win32":
@@ -289,3 +322,81 @@ async def send_to_daemon(msg: IpcMessage | CanonicalIpcMessage) -> None:
         await _send_unix(msg)
     else:
         await _send_pipe(msg)
+
+
+# ---------------------------------------------------------------------------
+# Request/response IPC (used by approval_relay — waits for a reply line)
+# ---------------------------------------------------------------------------
+
+
+async def _request_unix(msg: CanonicalIpcMessage, timeout: float) -> dict | None:
+    reader, writer = await asyncio.open_unix_connection(SOCKET_PATH)
+    try:
+        writer.write(encode_message(msg))
+        await writer.drain()
+        line = await asyncio.wait_for(reader.readline(), timeout)
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+    if not line:
+        return None
+    data = json.loads(line.decode("utf-8"))
+    return data if isinstance(data, dict) else None
+
+
+def _request_pipe_sync(msg: CanonicalIpcMessage) -> dict | None:
+    """Blocking duplex named-pipe round trip (Windows, runs in a thread)."""
+    import ctypes
+    import ctypes.wintypes as wt  # type: ignore[import]
+
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    OPEN_EXISTING = 3
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+    k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+
+    handle = k32.CreateFileW(
+        APPROVAL_PIPE_PATH,
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        None,
+        OPEN_EXISTING,
+        0,
+        None,
+    )
+    if handle == INVALID_HANDLE_VALUE:
+        raise OSError("Approval pipe not available")
+    try:
+        data = encode_message(msg)
+        written = wt.DWORD(0)
+        k32.WriteFile(handle, data, len(data), ctypes.byref(written), None)
+        chunks: list[bytes] = []
+        while True:
+            buf = ctypes.create_string_buffer(4096)
+            got = wt.DWORD(0)
+            ok = k32.ReadFile(handle, buf, 4096, ctypes.byref(got), None)
+            if not ok or got.value == 0:
+                break
+            chunks.append(buf.raw[: got.value])
+            if b"\n" in chunks[-1]:
+                break
+    finally:
+        k32.CloseHandle(handle)
+    line = b"".join(chunks).strip()
+    if not line:
+        return None
+    result = json.loads(line.decode("utf-8"))
+    return result if isinstance(result, dict) else None
+
+
+async def request_from_daemon(msg: CanonicalIpcMessage, timeout: float) -> dict | None:
+    """Send *msg* and wait up to *timeout* seconds for one JSON reply line."""
+    if IPC_BACKEND == "unix":
+        return await _request_unix(msg, timeout)
+    loop = asyncio.get_running_loop()
+    return await asyncio.wait_for(
+        loop.run_in_executor(None, _request_pipe_sync, msg), timeout
+    )
