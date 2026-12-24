@@ -66,7 +66,7 @@ Install it one of two ways:
 
 1. GitHub Releases: download `oh-my-wrist-prg-<version>.zip` from the latest release, unzip it, connect your Garmin device over USB, then copy the matching `oh-my-wrist-<device-id>.prg` file to `/GARMIN/Apps/`.
 2. Connect IQ Store: [DOWNLOAD](https://apps.garmin.com/en-US/apps/1fff0ec7-4813-4f94-8d24-3dc9fef0b9df)
-3. Build from source: install Connect IQ SDK 9.1+, then run `tools/build_garmin.sh release` and copy the generated device-specific `.prg` file from `build/garmin/` to `/GARMIN/Apps/`. VS Code single-device builds from `garmin/` write `bin/oh-my-wrist.prg`.
+3. Build from source: install Connect IQ SDK 9.1+, then run `tools/build_garmin.sh --device <device-id>` and copy the generated `.prg` file from `build/garmin/` to `/GARMIN/Apps/`. Without `--device` it builds `descentg2` (override with `GARMIN_DEVICE`). `release`, `store` and `all` build every supported device, limited to one CPU core unless you pass `--cores N`. VS Code single-device builds from `garmin/` write `bin/oh-my-wrist.prg`.
 
 ### 4. Start coding
 
@@ -145,10 +145,34 @@ restart the watch app so the new BLE service UUID is registered cleanly.
 | `oh-my-wrist install [--provider claude\|opencode\|both]` | Configure hooks, plugin, and OS service |
 | `oh-my-wrist uninstall [--provider …]` | Remove hooks, plugin, and service |
 | `oh-my-wrist test [message] [--provider claude\|opencode]` | Send a test message to the daemon |
-| `oh-my-wrist config [--show\|--haptic on\|off\|--quiet-start HH:MM\|--quiet-end HH:MM]` | View or update configuration |
+| `oh-my-wrist config [--show\|--haptic on\|off\|--quiet-start HH:MM\|--quiet-end HH:MM\|--approval on\|off\|--approval-timeout SECONDS]` | View or update configuration |
+| `oh-my-wrist approve` | Claude Code `PermissionRequest` hook (installed for you); waits for an allow/deny press on the watch |
 | `oh-my-wrist set-id ID` | Set BLE connection ID (`0`–`255`) and queue an update for a running daemon |
 | `oh-my-wrist opencode install\|uninstall\|status` | Manage the OpenCode plugin |
 | `oh-my-wrist logs [-n LINES]` | Tail the daemon log |
+
+### Approve permission requests from the watch
+
+When Claude Code asks for permission to run a tool, the watch vibrates and
+shows the request (`bash` + the command, `edit` + the file name, `web` + the
+host, …). Press **START** to allow or **BACK** to deny. The answer travels back
+over BLE to the daemon, and the `oh-my-wrist approve` hook returns it to
+Claude Code.
+
+- The terminal prompt is still shown and still works: whichever answer comes
+  first wins, and answering in the terminal clears the watch prompt.
+- If the watch isn't connected, the feature is off, or nobody answers within
+  `approval_timeout_s` (default 60 s), the hook returns no decision and the
+  terminal prompt decides as usual. The hook never denies on its own.
+- Several requests at once are shown one after another.
+- `oh-my-wrist install` adds the `PermissionRequest` hook to
+  `~/.claude/settings.json`. Turn it off with `oh-my-wrist config --approval off`.
+
+```
+Claude Code ──PermissionRequest──▶ oh-my-wrist approve ──socket──▶ daemon
+     ▲                                     │                         │ BLE notify
+     └──── {"behavior":"allow"/"deny"} ◀───┘ ◀──── [A5,id,decision] ◀─ watch (START/BACK)
+```
 
 ## Configuration
 
@@ -175,6 +199,8 @@ oh-my-wrist set-id 42
 | `quiet_start` | `22:00` | Start of quiet window (HH:MM) |
 | `quiet_end` | `08:00` | End of quiet window (HH:MM) |
 | `connection_id` | `0` | BLE scan filter ID. The watch only connects to daemons with the same ID. |
+| `approval_enabled` | `true` | Approve/deny Claude Code permission requests from the watch |
+| `approval_timeout_s` | `60` | Seconds to wait for a watch answer (5–110) before the terminal prompt decides |
 
 The connection ID is not authentication; it is a collision reducer for rooms
 where multiple people run oh-my-wrist. ID `0` is the default and preserves the

@@ -79,9 +79,11 @@ class TestPushEvent:
         class _Properties(IntFlag):
             read = 1
             notify = 2
+            write = 8
 
         class _Permissions(IntFlag):
             readable = 1
+            writeable = 2
 
         bless_server = MagicMock(return_value=mock_server)
         fake_bless = types.SimpleNamespace(
@@ -125,9 +127,11 @@ class TestPushEvent:
         class _Properties(IntFlag):
             read = 1
             notify = 2
+            write = 8
 
         class _Permissions(IntFlag):
             readable = 1
+            writeable = 2
 
         bless_server = MagicMock(return_value=mock_server)
         expected_uuid = service_uuid_for_connection_id(42)
@@ -169,9 +173,11 @@ class TestPushEvent:
         class _Properties(IntFlag):
             read = 1
             notify = 2
+            write = 8
 
         class _Permissions(IntFlag):
             readable = 1
+            writeable = 2
 
         bless_server = MagicMock(return_value=mock_server)
         notify_uuids = {
@@ -229,9 +235,11 @@ class TestPushEvent:
         class _Properties(IntFlag):
             read = 1
             notify = 2
+            write = 8
 
         class _Permissions(IntFlag):
             readable = 1
+            writeable = 2
 
         bless_server = MagicMock(return_value=mock_server)
 
@@ -271,9 +279,11 @@ class TestPushEvent:
         class _Properties(IntFlag):
             read = 1
             notify = 2
+            write = 8
 
         class _Permissions(IntFlag):
             readable = 1
+            writeable = 2
 
         bless_server = MagicMock(return_value=mock_server)
 
@@ -314,9 +324,11 @@ class TestPushEvent:
         class _Properties(IntFlag):
             read = 1
             notify = 2
+            write = 8
 
         class _Permissions(IntFlag):
             readable = 1
+            writeable = 2
 
         bless_server = MagicMock(return_value=mock_server)
 

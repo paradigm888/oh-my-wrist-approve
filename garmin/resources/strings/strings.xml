@@ -18,4 +18,11 @@
     <string id="ConnectionIdBackExit">BACK exit</string>
     <string id="ConnectionIdEditHint">UP/DOWN edit</string>
     <string id="ConnectionIdSaveHint">SELECT save</string>
+
+    <!-- Permission approval prompt -->
+    <string id="ApprovalHeader">[ claude.approve ]</string>
+    <string id="ApprovalAllowHint">START allow</string>
+    <string id="ApprovalDenyHint">BACK deny</string>
+    <string id="ApprovalSending">sending...</string>
+    <string id="ApprovalFailed">send failed, retry</string>
 </strings>

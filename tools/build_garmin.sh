@@ -100,14 +100,43 @@ find_key() {
 
 # --- Parse args ---------------------------------------------------------------
 
-MODE="all"
+# Default is one watch. Building every device keeps the CPU busy for a long time.
+MODE="device"
+DEVICE="${GARMIN_DEVICE:-descentg2}"
 KEY_OVERRIDE=""
+
+# CPU cores the multi-device builds may use. Devices are already built one after
+# another, but a single monkeyc run spreads over every core it can see.
+# CI runners are throwaway machines, so they are not limited (0 = no limit).
+if [[ -n "${CI:-}" ]]; then
+    CORES="${GARMIN_BUILD_CORES:-0}"
+else
+    CORES="${GARMIN_BUILD_CORES:-1}"
+fi
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        device)  MODE="device" ;;
         release) MODE="release" ;;
         store)   MODE="store" ;;
         all)     MODE="all" ;;
+        --device)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --device requires a device id" >&2
+                exit 1
+            fi
+            MODE="device"
+            DEVICE="$2"
+            shift
+            ;;
+        --cores)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --cores requires a number" >&2
+                exit 1
+            fi
+            CORES="$2"
+            shift
+            ;;
         --key)
             if [[ $# -lt 2 ]]; then
                 echo "Error: --key requires a path" >&2
@@ -117,11 +146,16 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            echo "Usage: $0 [release|store|all] [--key /path/to/developer_key]"
+            echo "Usage: $0 [device|release|store|all] [--device ID] [--cores N] [--key /path/to/developer_key]"
             echo ""
-            echo "  release  Build per-device .prg files (for GitHub releases)"
-            echo "  store    Build .iq package (for Connect IQ Store)"
-            echo "  all      Both (default)"
+            echo "  device   Build one .prg for your own watch (default: $DEVICE)"
+            echo "  release  Build per-device .prg files for every device (for GitHub releases)"
+            echo "  store    Build .iq package for every device (for Connect IQ Store)"
+            echo "  all      release + store"
+            echo ""
+            echo "  --device ID  Watch to build in device mode (or set GARMIN_DEVICE)"
+            echo "  --cores N    CPU cores for release/store/all (or set GARMIN_BUILD_CORES)."
+            echo "               Default 1, or no limit when CI is set. 0 = no limit."
             exit 0
             ;;
         *) echo "Unknown argument: $1" >&2; exit 1 ;;
@@ -129,7 +163,30 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+if ! [[ "$CORES" =~ ^[0-9]+$ ]]; then
+    echo "Error: cores must be a non-negative integer, got: $CORES" >&2
+    exit 1
+fi
+CORES=$((10#$CORES))
+
 MONKEYC="$(find_monkeyc)"
+
+# --- Check that image resources are real files, not Git LFS pointers ----------
+# Without git-lfs installed, a clone leaves 130-byte text pointers in place of
+# the PNGs and monkeyc fails with "Could not process image for bitmap".
+
+LFS_POINTERS=()
+while IFS= read -r -d '' img; do
+    if head -c 64 "$img" | grep -q "git-lfs.github.com/spec"; then
+        LFS_POINTERS+=("$img")
+    fi
+done < <(find "$REPO_ROOT/garmin/resources" -name '*.png' -print0)
+
+if [[ ${#LFS_POINTERS[@]} -gt 0 ]]; then
+    echo "Error: ${#LFS_POINTERS[@]} PNG resource(s) are Git LFS pointers, e.g. ${LFS_POINTERS[0]}" >&2
+    echo "Install git-lfs and run 'git lfs pull' before building." >&2
+    exit 1
+fi
 
 if [[ -n "$KEY_OVERRIDE" ]]; then
     DEV_KEY="$KEY_OVERRIDE"
@@ -149,13 +206,47 @@ if [[ ${#DEVICES[@]} -eq 0 ]]; then
     exit 1
 fi
 
+if [[ "$MODE" == "device" ]]; then
+    found=0
+    for d in "${DEVICES[@]}"; do
+        if [[ "$d" == "$DEVICE" ]]; then
+            found=1
+        fi
+    done
+    if (( ! found )); then
+        echo "Error: device '$DEVICE' is not in $MANIFEST" >&2
+        exit 1
+    fi
+    DEVICES=("$DEVICE")
+fi
+
+# --- CPU limit for multi-device builds ---------------------------------------
+
+LIMIT=()
+if [[ "$MODE" != "device" ]] && (( CORES > 0 )); then
+    LIMIT=(nice -n 19)
+    if command -v taskset >/dev/null 2>&1 && command -v nproc >/dev/null 2>&1; then
+        available="$(nproc)"
+        if (( CORES > available )); then
+            CORES="$available"
+        fi
+        LIMIT+=(taskset -c "0-$((CORES - 1))")
+    else
+        # No taskset (macOS): ask the JVM to size its thread pools for N cores.
+        export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -XX:ActiveProcessorCount=$CORES"
+    fi
+    echo "CPU:    limited to $CORES core(s), low priority"
+fi
+
 echo "SDK:    $MONKEYC"
 echo "Key:    $DEV_KEY"
 echo "Devices: ${#DEVICES[@]} (${DEVICES[*]})"
 echo ""
 
 mkdir -p "$OUT_DIR"
-rm -rf "$LOG_DIR"
+if [[ "$MODE" != "device" ]]; then
+    rm -rf "$LOG_DIR"
+fi
 mkdir -p "$LOG_DIR"
 
 if [[ "$MODE" == "release" || "$MODE" == "all" ]]; then
@@ -169,7 +260,7 @@ FAILED=()
 
 # --- Build per-device .prg files ---------------------------------------------
 
-if [[ "$MODE" == "release" || "$MODE" == "all" ]]; then
+if [[ "$MODE" != "store" ]]; then
     echo "=== Building per-device .prg files ==="
     for device in "${DEVICES[@]}"; do
         outfile="$OUT_DIR/${APP_NAME}-${device}.prg"
@@ -181,7 +272,7 @@ if [[ "$MODE" == "release" || "$MODE" == "all" ]]; then
             echo "jungle=$JUNGLE"
             echo "output=$outfile"
             echo ""
-            "$MONKEYC" \
+            ${LIMIT[@]+"${LIMIT[@]}"} "$MONKEYC" \
                 -d "$device" \
                 -f "$JUNGLE" \
                 -o "$outfile" \
@@ -211,7 +302,7 @@ if [[ "$MODE" == "store" || "$MODE" == "all" ]]; then
         echo "jungle=$JUNGLE"
         echo "output=$iq_file"
         echo ""
-        "$MONKEYC" \
+        ${LIMIT[@]+"${LIMIT[@]}"} "$MONKEYC" \
             -e \
             -f "$JUNGLE" \
             -o "$iq_file" \
@@ -237,7 +328,12 @@ rm -f "$OUT_DIR"/*.debug.xml
 echo "=== Output ==="
 echo "Compiler logs: $LOG_DIR"
 ARTIFACTS=()
-for artifact in "$OUT_DIR"/*.prg "$OUT_DIR"/*.iq; do
+if [[ "$MODE" == "device" ]]; then
+    CANDIDATES=("$OUT_DIR/${APP_NAME}-${DEVICE}.prg")
+else
+    CANDIDATES=("$OUT_DIR"/*.prg "$OUT_DIR"/*.iq)
+fi
+for artifact in "${CANDIDATES[@]}"; do
     if [[ -e "$artifact" ]]; then
         ARTIFACTS+=("$artifact")
     fi

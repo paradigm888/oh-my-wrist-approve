@@ -10,8 +10,14 @@ Schema
   "haptic_enabled": true,
   "quiet_start": "22:00",
   "quiet_end": "08:00",
-  "connection_id": 0
+  "connection_id": 0,
+  "approval_enabled": true,
+  "approval_timeout_s": 60
 }
+
+``approval_enabled`` / ``approval_timeout_s`` control approving Claude Code
+permission requests from the watch (see :mod:`ohm.approval`).  After the
+timeout the request falls back to Claude Code's normal terminal prompt.
 
 Quiet-hours logic
 -----------------
@@ -47,7 +53,14 @@ _DEFAULTS: dict = {
     "quiet_start": "22:00",
     "quiet_end": "08:00",
     "connection_id": 0,
+    "approval_enabled": True,
+    "approval_timeout_s": 60,
 }
+
+# The installed PermissionRequest hook has a fixed Claude Code timeout
+# (see install._APPROVE_HOOK_TIMEOUT_S); the daemon wait must end before it.
+APPROVAL_TIMEOUT_MIN_S = 5
+APPROVAL_TIMEOUT_MAX_S = 110
 
 
 def _ensure_private_config_dir() -> None:
@@ -74,6 +87,15 @@ def _coerce_connection_id(value: object) -> int:
     return _DEFAULTS["connection_id"]
 
 
+def _coerce_approval_timeout(value: object) -> int:
+    """Return an approval timeout clamped to the supported range."""
+    try:
+        n = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return _DEFAULTS["approval_timeout_s"]
+    return max(APPROVAL_TIMEOUT_MIN_S, min(APPROVAL_TIMEOUT_MAX_S, n))
+
+
 # ---------------------------------------------------------------------------
 # Config dataclass-like object
 # ---------------------------------------------------------------------------
@@ -90,6 +112,12 @@ class Config:
         self.quiet_end: str = str(data.get("quiet_end", _DEFAULTS["quiet_end"]))
         self.connection_id: int = _coerce_connection_id(
             data.get("connection_id", _DEFAULTS["connection_id"])
+        )
+        self.approval_enabled: bool = bool(
+            data.get("approval_enabled", _DEFAULTS["approval_enabled"])
+        )
+        self.approval_timeout_s: int = _coerce_approval_timeout(
+            data.get("approval_timeout_s", _DEFAULTS["approval_timeout_s"])
         )
 
     # ------------------------------------------------------------------
@@ -140,6 +168,8 @@ class Config:
             "quiet_start": self.quiet_start,
             "quiet_end": self.quiet_end,
             "connection_id": self.connection_id,
+            "approval_enabled": self.approval_enabled,
+            "approval_timeout_s": self.approval_timeout_s,
         }
 
     def __repr__(self) -> str:
@@ -147,7 +177,9 @@ class Config:
             f"Config(haptic_enabled={self.haptic_enabled!r}, "
             f"quiet_start={self.quiet_start!r}, "
             f"quiet_end={self.quiet_end!r}, "
-            f"connection_id={self.connection_id!r})"
+            f"connection_id={self.connection_id!r}, "
+            f"approval_enabled={self.approval_enabled!r}, "
+            f"approval_timeout_s={self.approval_timeout_s!r})"
         )
 
 
@@ -280,5 +312,16 @@ def set_connection_id(connection_id: int) -> Config:
         raise ValueError("connection_id must be in 0..255")
     cfg = load_config()
     cfg.connection_id = connection_id
+    save_config(cfg)
+    return cfg
+
+
+def set_approval(enabled: bool | None = None, timeout_s: int | None = None) -> Config:
+    """Update watch-approval settings and persist."""
+    cfg = load_config()
+    if enabled is not None:
+        cfg.approval_enabled = enabled
+    if timeout_s is not None:
+        cfg.approval_timeout_s = _coerce_approval_timeout(timeout_s)
     save_config(cfg)
     return cfg

@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 # We import the module under test after patching the settings path
 from ohm.install import (
+    _APPROVE_COMMAND,
     _HOOK_COMMAND,
     _atomic_write_json,
     _is_hook_present,
@@ -161,8 +162,11 @@ class TestPatchClaudeSettings:
             patch_claude_settings()
         data = _read_settings(settings_path)
         for event, entries in data["hooks"].items():
+            expected = (
+                _APPROVE_COMMAND if event == "PermissionRequest" else _HOOK_COMMAND
+            )
             found = any(
-                hook.get("command") == _HOOK_COMMAND
+                hook.get("command") == expected
                 for entry in entries
                 for hook in entry.get("hooks", [])
             )
@@ -181,6 +185,30 @@ class TestPatchClaudeSettings:
                             f"async flag not True in event {event}: {hook}"
                         )
 
+    def test_permission_request_hook_is_sync_with_timeout(self, tmp_path):
+        settings_path = tmp_path / ".claude" / "settings.json"
+        with patch("ohm.install.CLAUDE_SETTINGS_PATH", settings_path):
+            patch_claude_settings()
+        data = _read_settings(settings_path)
+        hooks = [
+            hook
+            for entry in data["hooks"]["PermissionRequest"]
+            for hook in entry.get("hooks", [])
+        ]
+        assert len(hooks) == 1
+        assert hooks[0]["command"] == _APPROVE_COMMAND
+        assert hooks[0]["command"].endswith(" approve")
+        assert not hooks[0].get("async")
+        assert hooks[0]["timeout"] > 110
+
+    def test_uninstall_removes_permission_request_hook(self, tmp_path):
+        settings_path = tmp_path / ".claude" / "settings.json"
+        with patch("ohm.install.CLAUDE_SETTINGS_PATH", settings_path):
+            patch_claude_settings()
+            remove_claude_hooks()
+        data = _read_settings(settings_path)
+        assert data["hooks"].get("PermissionRequest", []) == []
+
     def test_idempotent_double_install(self, tmp_path):
         settings_path = tmp_path / ".claude" / "settings.json"
         with patch("ohm.install.CLAUDE_SETTINGS_PATH", settings_path):
@@ -193,7 +221,7 @@ class TestPatchClaudeSettings:
                 hook
                 for entry in entries
                 for hook in entry.get("hooks", [])
-                if hook.get("command") == _HOOK_COMMAND
+                if hook.get("command") in (_HOOK_COMMAND, _APPROVE_COMMAND)
             ]
             assert len(our_hooks) == 1, (
                 f"Event {event} has {len(our_hooks)} copies of our hook (expected 1)"

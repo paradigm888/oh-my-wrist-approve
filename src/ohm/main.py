@@ -9,6 +9,7 @@ Commands
   install     Auto-configure Claude Code hooks + register system service
   uninstall   Remove hooks and service registration
   hook        Entry point called by Claude Code hook events (stdin JSON)
+  approve     PermissionRequest hook: allow/deny from the watch buttons
   test        Send a test status string to simulate Claude Code activity
   logs        Tail the daemon log
   config      View or update haptic / quiet-hours configuration
@@ -352,6 +353,19 @@ def hook_cmd() -> None:
 
 
 # ---------------------------------------------------------------------------
+# approve  (Claude Code PermissionRequest hook — answer from the watch)
+# ---------------------------------------------------------------------------
+
+
+@cli.command(name="approve")
+def approve_cmd() -> None:
+    """PermissionRequest hook: wait for an allow/deny press on the watch."""
+    from ohm.approval_relay import main as relay_main
+
+    relay_main()
+
+
+# ---------------------------------------------------------------------------
 # statusline  (called by Claude Code statusLine command)
 # ---------------------------------------------------------------------------
 
@@ -431,17 +445,35 @@ def test(message: str, provider: str) -> None:
     help="End of quiet hours.",
 )
 @click.option(
+    "--approval",
+    "approval",
+    type=click.Choice(["on", "off"]),
+    default=None,
+    help="Enable or disable approving permission requests from the watch.",
+)
+@click.option(
+    "--approval-timeout",
+    "approval_timeout",
+    type=int,
+    default=None,
+    metavar="SECONDS",
+    help="Seconds to wait for a watch answer before the terminal prompt decides.",
+)
+@click.option(
     "--show", is_flag=True, default=False, help="Print the current configuration."
 )
 def config_cmd(
     haptic: str | None,
     quiet_start: str | None,
     quiet_end: str | None,
+    approval: str | None,
+    approval_timeout: int | None,
     show: bool,
 ) -> None:
     """View or update oh-my-wrist configuration."""
     from ohm.config import (
         load_config,
+        set_approval,
         set_haptic,
         set_quiet_end,
         set_quiet_start,
@@ -464,12 +496,25 @@ def config_cmd(
         click.echo(f"Quiet end: {cfg.quiet_end}")
         changed = True
 
+    if approval is not None or approval_timeout is not None:
+        cfg = set_approval(
+            enabled=None if approval is None else approval == "on",
+            timeout_s=approval_timeout,
+        )
+        click.echo(
+            f"Watch approval: {'enabled' if cfg.approval_enabled else 'disabled'}"
+            f" (timeout {cfg.approval_timeout_s}s)"
+        )
+        changed = True
+
     if show or not changed:
         cfg = load_config()
         click.echo(f"haptic_enabled : {cfg.haptic_enabled}")
         click.echo(f"quiet_start    : {cfg.quiet_start}")
         click.echo(f"quiet_end      : {cfg.quiet_end}")
         click.echo(f"connection_id  : {cfg.connection_id}")
+        click.echo(f"approval       : {cfg.approval_enabled}")
+        click.echo(f"approval_timeout_s : {cfg.approval_timeout_s}")
 
 
 # ---------------------------------------------------------------------------

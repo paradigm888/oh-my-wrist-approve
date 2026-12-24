@@ -80,7 +80,20 @@ _HOOK_COMMAND = _ohm_command("hook")
 
 _HOOK_ENTRY = {"type": "command", "command": _HOOK_COMMAND, "async": True}
 
+# PermissionRequest hook — lets the watch allow/deny a tool call.  It must be
+# synchronous (not "async") because Claude Code reads its decision from
+# stdout.  The Claude Code timeout must exceed the daemon's approval wait
+# (config.APPROVAL_TIMEOUT_MAX_S) so the hook always exits on its own.
+_APPROVE_HOOK_TIMEOUT_S = 120
+_APPROVE_COMMAND = _ohm_command("approve")
+_APPROVE_ENTRY = {
+    "type": "command",
+    "command": _APPROVE_COMMAND,
+    "timeout": _APPROVE_HOOK_TIMEOUT_S,
+}
+
 _HOOK_EVENTS = {
+    "PermissionRequest": [{"matcher": "", "hooks": [_APPROVE_ENTRY]}],
     "PreToolUse": [{"matcher": "", "hooks": [_HOOK_ENTRY]}],
     "PostToolUse": [{"matcher": "", "hooks": [_HOOK_ENTRY]}],
     "Notification": [{"hooks": [_HOOK_ENTRY]}],
@@ -169,7 +182,8 @@ def _is_hook_present(hooks_list: list[dict]) -> bool:
     """
     for entry in hooks_list:
         for hook in entry.get("hooks", []):
-            if _is_ohm_command(hook.get("command"), "hook"):
+            cmd = hook.get("command")
+            if _is_ohm_command(cmd, "hook") or _is_ohm_command(cmd, "approve"):
                 return True
     return False
 
